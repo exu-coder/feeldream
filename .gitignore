@@ -3,3 +3,6 @@ offline-sites.zip
 __pycache__/
 *.pyc
 .playwright/
+*.tar.gz
+*.tar.gz.*
+SHA256SUMS.txt

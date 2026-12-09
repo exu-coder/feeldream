@@ -1,3 +1,7 @@
+# crawl_all.py — single-site deep offline-mirror crawler.
+# Usage: python crawl_all.py https://daisyui.com/ --max-urls 0 --no-serve
+#        python crawl_all.py daisyui.com --render --root ./offline-sites
+# --max-urls 0 means unlimited (every reachable page/asset).
 import argparse, gzip, json, os, queue, re, socket, ssl, sys, threading, time, zlib
 import http.client, http.server, functools, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
@@ -16,7 +20,7 @@ SITES = [
     "goodui.dev",
 ]
 
-ROOT = os.environ.get("CRAWL_ROOT", "/mnt/sdcard/uiverse.io/offline-sites")
+ROOT = os.environ.get("CRAWL_ROOT", "offline-sites")
 UA = ("Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36")
 HEADERS = {"User-Agent": UA, "Accept": "*/*",
@@ -285,6 +289,14 @@ def extract_assets(text, base, domain, ctype=""):
             for a in RE_ATTR.finditer(tag):
                 n = norm_url(a.group(1), base, domain)
                 if n: urls.add(n)
+    # <meta property="og:image" content="..."> / twitter:* use content=, not href/src
+    for tag in RE_META.findall(text):
+        low = tag.lower()
+        if "og:" in low or "twitter:" in low:
+            m = re.search(r'content\s*=\s*["\']([^"\']+)["\']', tag, re.I)
+            if m:
+                n = norm_url(m.group(1), base, domain)
+                if n: urls.add(n)
     for rx in (RE_CSS_URL, RE_CSS_IMPORT):
         for m in rx.finditer(text):
             n = norm_url(m.group(1), base, domain)
@@ -387,7 +399,7 @@ def rewrite_links(html, page_url, file_path, site_root):
 # SiteJob
 # ============================================================================
 class SiteJob:
-    def __init__(self, start, root, do_render=False, max_urls=50000):
+    def __init__(self, start, root, do_render=False, max_urls=0):
         self.start = start
         self.root = root
         self.host = host_of(start)
@@ -418,7 +430,8 @@ class SiteJob:
     def add(self, u):
         with self.lock:
             if u in self.visited: return
-            if len(self.visited) >= self.max_urls: return
+            # max_urls == 0 means unlimited: crawl every reachable URL.
+            if self.max_urls and len(self.visited) >= self.max_urls: return
             self.visited.add(u)
         self.q.put(u)
 
@@ -447,8 +460,12 @@ class SiteJob:
         ext = os.path.splitext(lp)[1].lower()
 
         # ---------------- render path ----------------
+        # Re-render HTML pages even if a raw copy is already on disk: this
+        # makes a second `--render` run (after a `--no-render` run) upgrade
+        # pages to hydrated DOM, while non-HTML assets already saved are
+        # still skipped by the plain-fetch path below (resume behaviour).
         if (self.do_render and RENDERER is not None
-                and url.endswith("/") and not os.path.isfile(lp)):
+                and url.endswith("/")):
             try:
                 html, net_urls, final_url, video = RENDERER.render(url)
                 with open(lp, "wb") as f:
@@ -518,7 +535,11 @@ class SiteJob:
             title_m = RE_TITLE.search(text) or RE_H1.search(text)
             page_title = strip_tags(title_m.group(1)) if title_m else ""
             snips = extract_snippets(text)
-            self._save_and_index_snippets(url, page_title, snips)
+            # Skip snippet indexing for files resumed from disk: they were
+            # already indexed by the run that saved them (avoids INDEX.md
+            # duplicates on a resumed run).
+            if not skipped:
+                self._save_and_index_snippets(url, page_title, snips)
             try:
                 new_html = rewrite_links(text, url, lp,
                                           os.path.join(self.root, safe_dirname(self.host)))
@@ -595,7 +616,7 @@ def run_crawler(sites, root, parallel, threads_per_site, do_render, max_urls):
     normed = [norm_site(s) for s in sites]
     jobs = [SiteJob(u, root, do_render, max_urls) for u in normed]
     print(f"Sites: {len(jobs)} | parallel: {parallel} | threads/site: {threads_per_site} "
-          f"| render: {do_render} | max_urls: {max_urls}")
+          f"| render: {do_render} | max_urls: {max_urls if max_urls else 'unlimited'}")
 
     hosts = sorted({host_of(u) for u in normed})
     t_res = time.time()
@@ -664,26 +685,38 @@ def serve_all(root, base_port):
 # ============================================================================
 def main():
     global RENDERER
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(
+        description="Single-site deep offline-mirror crawler")
+    ap.add_argument("site", nargs="?",
+                    help="single site to crawl, e.g. https://daisyui.com/ or daisyui.com")
     ap.add_argument("--root", default=ROOT)
     ap.add_argument("--parallel", type=int, default=0,
-                    help="sites crawling at once (default: all of them)")
+                    help="sites crawling at once (default: all of them; "
+                         "use 1 for a single-site run)")
     ap.add_argument("--threads-per-site", type=int, default=64,
-                    help="worker threads per site (default 64, same as crawl.py)")
-    ap.add_argument("--max-urls", type=int, default=50000)
+                    help="worker threads per site (default 64)")
+    ap.add_argument("--max-urls", type=int, default=0,
+                    help="max URLs per site (default 0 = unlimited)")
     ap.add_argument("--render", action="store_true")
     ap.add_argument("--no-render", action="store_true")
     ap.add_argument("--record", action="store_true")
-    ap.add_argument("--only", nargs="+")
+    ap.add_argument("--only", nargs="+",
+                    help="legacy: crawl matching entries from the built-in site list")
     ap.add_argument("--no-serve", action="store_true")
     ap.add_argument("--serve-only", action="store_true")
     ap.add_argument("--base-port", type=int, default=8080)
     args = ap.parse_args()
 
-    sites = SITES
-    if args.only:
+    if args.site:
+        sites = [args.site]
+    elif args.only:
         wanted = [w.lower() for w in args.only]
         sites = [s for s in SITES if any(w in s.lower() for w in wanted)]
+    elif args.serve_only:
+        sites = []
+    else:
+        ap.error("SITE argument required, e.g. "
+                 "python crawl_all.py https://daisyui.com/")
 
     parallel = args.parallel if args.parallel > 0 else len(sites)
 
