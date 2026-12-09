@@ -218,8 +218,11 @@ jobs:
             echo "::error::No crawl output directory at $CRAWL_ROOT"
             exit 1
           fi
-          if [ -z "$(find "$CRAWL_ROOT" -type f -print -quit)" ]; then
-            echo "::error::Crawl produced no files under $CRAWL_ROOT"
+          # _errors.log / INDEX.md are created even for a fully-failed
+          # crawl, so require at least one real mirrored/metadata file.
+          REAL_FILES=$(find "$CRAWL_ROOT" -type f ! -name '_errors.log' ! -name 'INDEX.md' | wc -l)
+          if [ "$REAL_FILES" -eq 0 ]; then
+            echo "::error::Crawl produced no mirrored files under $CRAWL_ROOT"
             exit 1
           fi
           tar -czf "$ARCHIVE" -C "$CRAWL_ROOT" .

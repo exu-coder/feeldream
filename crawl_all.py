@@ -643,6 +643,7 @@ def run_crawler(sites, root, parallel, threads_per_site, do_render, max_urls):
     for j in jobs:
         print(f"  {j.host:35s} ok={j.ok:5d} err={j.err:3d} "
               f"snippets->{j.snippets_dir}")
+    return jobs
 
 # ============================================================================
 # Server
@@ -742,8 +743,14 @@ def main():
 
     try:
         if not args.serve_only:
-            run_crawler(sites, args.root, parallel,
-                        args.threads_per_site, do_render, args.max_urls)
+            jobs = run_crawler(sites, args.root, parallel,
+                               args.threads_per_site, do_render, args.max_urls)
+            # Total failure (nothing fetched successfully) is a failed run,
+            # not a successful empty mirror.
+            if jobs and sum(j.ok for j in jobs) == 0 and sum(j.err for j in jobs) > 0:
+                print("Crawl failed for every URL (ok=0); exiting non-zero.",
+                      file=sys.stderr)
+                sys.exit(1)
         if not args.no_serve:
             serve_all(args.root, args.base_port)
     finally:
