@@ -200,7 +200,7 @@ jobs:
           fi
           echo "Site: $SITE | render: $RENDER | root: $CRAWL_ROOT"
           python crawl_all.py "$SITE" --max-urls 0 --no-serve --parallel 1 \
-            --threads-per-site 32 --root "$CRAWL_ROOT" "$RENDER_FLAG"
+            --threads-per-site 64 --root "$CRAWL_ROOT" "$RENDER_FLAG"
 
       # Package even if the crawl step failed (partial mirror is still
       # useful), but not if the job was cancelled (e.g. 350-minute timeout).

@@ -255,9 +255,9 @@ class Renderer:
             page.on("request", lambda req: captured.append(req.url))
             try:
                 page.goto(url, wait_until="networkidle", timeout=timeout)
-                try: page.wait_for_load_state("networkidle", timeout=5000)
+                try: page.wait_for_load_state("networkidle", timeout=2000)
                 except Exception: pass
-                page.wait_for_timeout(1200)
+                page.wait_for_timeout(500)
                 html = page.content()
                 final_url = page.url
                 if self.record:
@@ -382,13 +382,22 @@ def extract_snippets(html):
 def build_preview(site, page_url, page_title, sn):
     site_root = os.path.join(site.root, safe_dirname(site.host))
     gallery_dir = site.gallery_dir
-    css, js = [], []
-    for dirpath, _, files in os.walk(site_root):
-        for name in files:
-            full = os.path.join(dirpath, name)
-            rel = rel_from(gallery_dir, full)
-            if name.endswith(".css"): css.append(rel)
-            elif name.endswith((".js", ".mjs")): js.append(rel)
+    # Cache the asset list (refreshed every 30s): walking the whole mirror
+    # for every snippet made snippet-heavy sites quadratic.
+    cache = getattr(site, "_asset_cache", None)
+    now = time.time()
+    if cache is not None and now - cache[0] < 30:
+        css, js = cache[1], cache[2]
+    else:
+        css, js = [], []
+        for dirpath, _, files in os.walk(site_root):
+            for name in files:
+                full = os.path.join(dirpath, name)
+                rel = rel_from(gallery_dir, full)
+                if name.endswith(".css"): css.append(rel)
+                elif name.endswith((".js", ".mjs")): js.append(rel)
+        try: site._asset_cache = (now, css, js)
+        except Exception: pass
     css_tags = "\n".join(f'<link rel="stylesheet" href="{html_escape(c)}">' for c in css[:200])
     js_tags = "\n".join(f'<script src="{html_escape(j)}"></script>' for j in js[:200])
     body = sn["code"]
