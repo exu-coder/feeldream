@@ -31,7 +31,8 @@ python crawl_all.py https://daisyui.com/ --max-urls 0 --no-serve \
 
 `--max-urls 0` means **unlimited** (every reachable page and asset). The
 crawler recursively parses HTML/CSS/JS/JSON/source-maps/manifests for more
-URLs, extracts every `<pre><code>` snippet to `_snippets/<host>/` plus a
+URLs, extracts every code snippet (`<pre><code>`, plain `<pre>`, and
+standalone `<code>` blocks) to `_snippets/<host>/` plus a
 standalone preview in `_gallery/<host>/` (indexed in `_snippets/<host>/INDEX.md`),
 writes per-page sidecars under `_meta/<host>/`, rewrites absolute URLs to
 relative paths, and logs failures to `_errors.log`. Re-running in the same

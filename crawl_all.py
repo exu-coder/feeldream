@@ -320,30 +320,60 @@ def extract_assets(text, base, domain, ctype=""):
         for m in rx.finditer(text):
             n = norm_url(m.group(1), base, domain)
             if n: urls.add(n)
-    if "json" in ctype or base.endswith((".json", ".webmanifest", ".map")):
+    if ("json" in ctype or base.endswith((".json", ".webmanifest", ".map"))
+            or "ld+json" in text or "@context" in text):
         for m in RE_JSON_KEYS.finditer(text):
             n = norm_url(m.group(1), base, domain)
             if n: urls.add(n)
     return urls
 
+RE_PRE_ANY = re.compile(r'<pre\b[^>]*>(.*?)</pre>', re.I | re.S)
+RE_CODE_ANY = re.compile(r'<code\b[^>]*>(.*?)</code>', re.I | re.S)
+
+def _unescape_code(raw):
+    return (raw.replace("&lt;", "<").replace("&gt;", ">")
+               .replace("&quot;", '"').replace("&#39;", "'")
+               .replace("&amp;", "&"))
+
+def _snip_lang(match_text, code):
+    mm = RE_SNIP_LANG_CLASS.search(match_text)
+    if mm: return mm.group(1).lower()
+    c = code.lstrip()
+    if c.startswith("<"): return "html"
+    if c.startswith(("function ", "const ", "let ", "import ", "export ",
+                     "var ", "=>")): return "js"
+    if c.startswith(("class ", "@tailwind", ".", "#", "@")): return "css"
+    if c.startswith(("tsx", "interface ", "type ", "enum ")): return "tsx"
+    return ""
+
 def extract_snippets(html):
     out = []
+    seen = set()
+    # Primary pass: <pre><code> and class-tagged <code> (original behaviour).
+    taken_spans = []
     for i, m in enumerate(RE_CODE_BLOCK.finditer(html)):
+        taken_spans.append(m.span())
         raw = m.group(1) or m.group(2) or ""
         if not raw.strip() or len(raw) > 250_000: continue
-        code = (raw.replace("&lt;", "<").replace("&gt;", ">")
-                    .replace("&quot;", '"').replace("&#39;", "'")
-                    .replace("&amp;", "&"))
-        lang = ""
-        mm = RE_SNIP_LANG_CLASS.search(m.group(0))
-        if mm: lang = mm.group(1).lower()
-        else:
-            c = code.lstrip()
-            if c.startswith("<"): lang = "html"
-            elif c.startswith(("function ", "const ", "let ", "import ", "export ")): lang = "js"
-            elif c.startswith(("class ", "@tailwind", ".")): lang = "css"
-            elif c.startswith(("tsx", "interface ", "type ", "enum ")): lang = "tsx"
-        out.append({"index": i, "lang": lang, "code": code})
+        code = _unescape_code(raw)
+        seen.add(code)
+        out.append({"index": i, "lang": _snip_lang(m.group(0), code), "code": code})
+    # Full-source pass: plain <pre> blocks and standalone <code> blocks that
+    # the primary pass misses. Anything overlapping an already-taken span is
+    # skipped (avoids cleaned duplicates of highlighted blocks); the length
+    # floor filters trivial inline mentions like <code>npm</code>.
+    def _taken(pos):
+        return any(s <= pos < e for s, e in taken_spans)
+    for rx in (RE_PRE_ANY, RE_CODE_ANY):
+        for m in rx.finditer(html):
+            if _taken(m.start()): continue
+            taken_spans.append(m.span())
+            code = _unescape_code(strip_tags(m.group(1) or ""))
+            if len(code.strip()) < 20 or len(code) > 250_000: continue
+            if code in seen: continue
+            seen.add(code)
+            out.append({"index": len(out), "lang": _snip_lang(m.group(0), code),
+                        "code": code})
     return out
 
 # ============================================================================
