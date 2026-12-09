@@ -27,8 +27,11 @@ jobs:
   # This is the inputs.site vs matrix.site fix: a matrix cannot directly use
   # `inputs.site` for manual runs AND the full 23-site list for scheduled
   # runs, so this tiny job emits one JSON matrix for the crawl job:
-  #   workflow_dispatch -> [{"site": "<inputs.site>", "render": <inputs.render>}]
-  #   schedule          -> all 23 sites, each with its recommended render flag
+  #   workflow_dispatch -> {"include":[{"site": "<inputs.site>", "render": <inputs.render>}]}
+  #   schedule          -> {"include":[ all 23 sites, each with its render flag ]}
+  # NOTE: `strategy.matrix: ${{ fromJSON(...) }}` expects this {"include":[...]}
+  # object shape; a bare [...] array fails matrix expansion and the crawl
+  # job never starts (resolve stays green, the run conclusions failure).
   # ---------------------------------------------------------------------------
   resolve:
     name: Resolve crawl matrix
@@ -86,7 +89,7 @@ jobs:
           else:
               matrix = [{"site": s, "render": r} for s, r in SITES]
 
-          payload = json.dumps(matrix, separators=(",", ":"))
+          payload = json.dumps({"include": matrix}, separators=(",", ":"))
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
               f.write(f"matrix={payload}\n")
           print(json.dumps(matrix, indent=2))
