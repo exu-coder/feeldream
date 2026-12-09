@@ -105,6 +105,13 @@ def norm_url(u, base, domain):
     path = p.path or "/"
     if not path.endswith("/") and "." not in path.split("/")[-1]:
         path += "/"
+    # Trap guard: reject paths with the same segment repeated 3x in a row
+    # (e.g. a parked domain's /1/1/1/... self-link loop, which is infinite
+    # even with --max-urls 0). Legitimate docs paths don't repeat like this.
+    parts = [seg for seg in path.split("/") if seg]
+    for i in range(len(parts) - 2):
+        if parts[i] == parts[i + 1] == parts[i + 2]:
+            return None
     return urllib.parse.urlunparse((p.scheme, p.netloc, path, "", p.query, ""))
 
 def local_path(root, url):
