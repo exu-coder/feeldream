@@ -1,0 +1,22 @@
+# Render Blueprint for https://render.com
+# The service runs app.py, which serves the live dashboard and crawls START_URL.
+services:
+  - type: web
+    name: offline-sites-crawler
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python app.py
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: PYTHONUNBUFFERED
+        value: "1"
+      - key: THREADS_PER_SITE
+        value: "32"
+      - key: CRAWL_ROOT
+        value: /tmp/offline-sites
+      # Optional overrides, set in the Render dashboard:
+      #   START_URL        default https://uiverse.io/
+      #   MAX_URLS         default 0 (unlimited)
+      #   HOST             default 0.0.0.0
