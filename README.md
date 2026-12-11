@@ -1,4 +1,4 @@
-# Offline sites crawler
+# Feeldream offline crawler
 
 A single-site deep mirror crawler with a live dashboard, ready to run as a
 [Render](https://render.com) web service. It mirrors every reachable page and
@@ -30,8 +30,8 @@ The service binds to `0.0.0.0:$PORT` automatically.
 |---|---|---|
 | `PORT` | `9090` | Set automatically by Render |
 | `HOST` | `0.0.0.0` | Bind address |
-| `START_URL` | `https://uiverse.io/` | Site to mirror |
-| `CRAWL_ROOT` | `./uiverse` | Output directory (use `/tmp/...` on Render) |
+| `START_URL` | `https://www.feeldream.id/` | Site to mirror |
+| `CRAWL_ROOT` | `./feeldream` | Output directory (use `/tmp/...` on Render) |
 | `THREADS_PER_SITE` | `256` | Worker threads |
 | `MAX_URLS` | `0` | `0` means unlimited |
 
@@ -52,11 +52,9 @@ already present under `CRAWL_ROOT`.
   disk if you need the mirror to survive restarts.
 - `curl_cffi` impersonates Chrome to get past Cloudflare. Without it the
   crawler falls back to the standard library (gzip/deflate + redirects).
-- A finished crawl produces `uiverse.zip` in `CRAWL_ROOT`, served at
+- A finished crawl produces `feeldream.zip` in `CRAWL_ROOT`, served at
   `/download.zip`.
 
 ## Credits
 
-- Dashboard activity indicator adapted from
-  [Uiverse.io by aryamitra06](https://uiverse.io/aryamitra06/silent-lion-21) (MIT).
 - Typeface: [Source Serif 4](https://fonts.google.com/specimen/Source+Serif+4) (SIL OFL).

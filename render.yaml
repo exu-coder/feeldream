@@ -17,6 +17,6 @@ services:
       - key: CRAWL_ROOT
         value: /tmp/offline-sites
       # Optional overrides, set in the Render dashboard:
-      #   START_URL        default https://uiverse.io/
+      #   START_URL        default https://www.feeldream.id/
       #   MAX_URLS         default 0 (unlimited)
       #   HOST             default 0.0.0.0

@@ -1,7 +1,7 @@
 __pycache__/
 *.pyc
 .playwright/
-uiverse/
+feeldream/
 offline-sites/
 *.zip
 *.tar.gz

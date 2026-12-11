@@ -9,13 +9,13 @@ try:
 except ImportError:
     HAVE_CFFI = False
 
-START = os.environ.get("START_URL", "https://uiverse.io/").strip()
+START = os.environ.get("START_URL", "https://www.feeldream.id/").strip()
 if not re.match(r"^https?://", START):
     START = "https://" + START
 if not START.endswith("/"):
     START += "/"
 
-ROOT = os.environ.get("CRAWL_ROOT", "./uiverse")
+ROOT = os.environ.get("CRAWL_ROOT", "./feeldream")
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 HEADERS = {"User-Agent": UA, "Accept": "*/*",
@@ -305,11 +305,9 @@ DASHBOARD_HTML = r"""<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#121110">
-<title>uiverse crawler — live mirror</title>
+<title>Feeldream crawler — live mirror</title>
 <!--
   Typeface: Source Serif 4 (SIL Open Font License)
-  Live activity indicator adapted from Uiverse.io by aryamitra06
-  (https://uiverse.io/aryamitra06/silent-lion-21, MIT License)
 -->
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -453,7 +451,7 @@ DASHBOARD_HTML = r"""<!doctype html>
 
   .state-pill[data-state="finished"] .loader { display: none; }
 
-  /* Activity bars, adapted from the Uiverse loader */
+  /* Activity bars, adapted from a loader component */
   .loader {
     display: inline-flex;
     align-items: center;
@@ -828,8 +826,8 @@ DASHBOARD_HTML = r"""<!doctype html>
       </svg>
     </span>
     <div class="brand-text">
-      <h1 translate="no">uiverse crawler</h1>
-      <p class="subtitle">Live mirror of uiverse.io</p>
+      <h1 translate="no">Feeldream crawler</h1>
+      <p class="subtitle">Live mirror of feeldream.id</p>
     </div>
   </div>
 
@@ -1231,7 +1229,7 @@ class Job:
 
 
 def make_zip():
-    zip_path = os.path.join(ROOT, "uiverse.zip")
+    zip_path = os.path.join(ROOT, "feeldream.zip")
     if os.path.exists(zip_path):
         try: os.remove(zip_path)
         except Exception: pass
@@ -1239,7 +1237,7 @@ def make_zip():
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         for dirpath, _, files in os.walk(ROOT):
             for name in files:
-                if name == "uiverse.zip":
+                if name == "feeldream.zip":
                     continue
                 full = os.path.join(dirpath, name)
                 arc = os.path.relpath(full, ROOT)
@@ -1301,7 +1299,7 @@ def dashboard_server(port, host="0.0.0.0"):
                 self.end_headers()
                 self.wfile.write(body)
             elif self.path == "/download.zip":
-                zip_path = os.path.join(ROOT, "uiverse.zip")
+                zip_path = os.path.join(ROOT, "feeldream.zip")
                 if not os.path.exists(zip_path):
                     self.send_response(404)
                     self.send_header("Content-Type", "text/plain")
@@ -1310,7 +1308,7 @@ def dashboard_server(port, host="0.0.0.0"):
                     return
                 self.send_response(200)
                 self.send_header("Content-Type", "application/zip")
-                self.send_header("Content-Disposition", 'attachment; filename="uiverse.zip"')
+                self.send_header("Content-Disposition", 'attachment; filename="feeldream.zip"')
                 self.send_header("Content-Length", str(os.path.getsize(zip_path)))
                 self.end_headers()
                 with open(zip_path, "rb") as f:
