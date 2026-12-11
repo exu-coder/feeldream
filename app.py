@@ -9,7 +9,7 @@ try:
 except ImportError:
     HAVE_CFFI = False
 
-START = os.environ.get("START_URL", "https://www.feeldream.id/").strip()
+START = os.environ.get("START_URL", "https://www.htmlku.com/").strip()
 if not re.match(r"^https?://", START):
     START = "https://" + START
 if not START.endswith("/"):
@@ -827,7 +827,7 @@ DASHBOARD_HTML = r"""<!doctype html>
     </span>
     <div class="brand-text">
       <h1 translate="no">Feeldream crawler</h1>
-      <p class="subtitle">Live mirror of feeldream.id</p>
+      <p class="subtitle">Live mirror of htmlku.com</p>
     </div>
   </div>
 
