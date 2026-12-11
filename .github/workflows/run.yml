@@ -1,0 +1,35 @@
+name: Run crawler
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  crawl:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run crawler (limited)
+        env:
+          START_URL: https://www.feeldream.id/
+          CRAWL_ROOT: /tmp/feeldream
+          THREADS_PER_SITE: "16"
+          MAX_URLS: "50"
+          PORT: "9090"
+        run: python app.py --zip-at-end
+
+      - name: Upload crawl output
+        uses: actions/upload-artifact@v4
+        with:
+          name: feeldream-crawl
+          path: /tmp/feeldream
