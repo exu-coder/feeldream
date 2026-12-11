@@ -1,13 +1,23 @@
 #!/usr/bin/env python3
-import argparse, gzip, json, os, queue, re, socket, ssl, sys, threading, time, zlib
-import http.client, http.server, functools, urllib.parse, hashlib
-from concurrent.futures import ThreadPoolExecutor
+import argparse, gzip, json, os, queue, re, ssl, sys, threading, time, urllib.request, zlib
+import http.server, functools, urllib.parse
 from html import escape as html_escape
 
-START = "https://uiverse.io/"
+try:
+    from curl_cffi import requests as cffi
+    HAVE_CFFI = True
+except ImportError:
+    HAVE_CFFI = False
+
+START = os.environ.get("START_URL", "https://uiverse.io/").strip()
+if not re.match(r"^https?://", START):
+    START = "https://" + START
+if not START.endswith("/"):
+    START += "/"
+
 ROOT = os.environ.get("CRAWL_ROOT", "./uiverse")
-UA = ("Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36")
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 HEADERS = {"User-Agent": UA, "Accept": "*/*",
            "Accept-Encoding": "gzip, deflate",
            "Accept-Language": "en-US,en;q=0.9",
@@ -108,62 +118,8 @@ def local_path(url):
     return os.path.join(ROOT, safe_dirname(p.netloc), safe.lstrip("/"))
 
 
-def rel_from(a_dir, b):
-    try:
-        return os.path.relpath(b, a_dir)
-    except Exception:
-        return b
-
-
 def strip_tags(s):
     return re.sub(r'<[^>]+>', '', s).strip()
-
-
-class ConnPool:
-    def __init__(self, per_host=512):
-        self.per_host = per_host
-        self.pools = {}
-        self.lock = threading.Lock()
-
-    def _q(self, key):
-        with self.lock:
-            q = self.pools.get(key)
-            if q is None:
-                q = queue.LifoQueue(maxsize=self.per_host)
-                self.pools[key] = q
-            return q
-
-    def acquire(self, scheme, host):
-        q = self._q((scheme, host))
-        try:
-            return q.get_nowait()
-        except queue.Empty:
-            if scheme == "https":
-                return http.client.HTTPSConnection(host, timeout=10, context=ctx)
-            return http.client.HTTPConnection(host, timeout=10)
-
-    def release(self, scheme, host, conn):
-        q = self._q((scheme, host))
-        try:
-            q.put_nowait(conn)
-        except queue.Full:
-            try: conn.close()
-            except Exception: pass
-
-    def drop_all(self):
-        with self.lock:
-            for q in self.pools.values():
-                while True:
-                    try:
-                        c = q.get_nowait()
-                        try: c.close()
-                        except Exception: pass
-                    except queue.Empty:
-                        break
-            self.pools.clear()
-
-
-POOL = ConnPool(per_host=512)
 
 
 class HttpErr(Exception):
@@ -171,102 +127,40 @@ class HttpErr(Exception):
 
 
 def fetch(url, depth=0):
-    p = urllib.parse.urlparse(url)
-    target = (p.path or "/") + ("?" + p.query if p.query else "")
-    last = None
-    for attempt in range(2):
-        conn = POOL.acquire(p.scheme, p.netloc)
+    if HAVE_CFFI:
         try:
-            conn.request("GET", target, headers=HEADERS)
-            r = conn.getresponse()
-            data = r.read()
-            status = r.status
-            enc = (r.getheader("Content-Encoding") or "").lower()
-            ctype = r.getheader("Content-Type") or ""
-            loc = r.getheader("Location")
-            if r.will_close:
-                try: conn.close()
-                except Exception: pass
-            else:
-                POOL.release(p.scheme, p.netloc, conn)
+            r = cffi.get(url, impersonate="chrome120", timeout=20,
+                         headers={"Accept-Language": "en-US,en;q=0.9"},
+                         allow_redirects=True)
         except Exception as e:
-            try: conn.close()
-            except Exception: pass
+            raise HttpErr(f"request failed: {e}")
+        if r.status_code >= 400:
+            raise HttpErr(f"HTTP {r.status_code}")
+        return r.content, r.headers.get("Content-Type", "")
+
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=ctx))
+    last = None
+    for _ in range(2):
+        try:
+            req = urllib.request.Request(url, headers=HEADERS)
+            with opener.open(req, timeout=20) as r:
+                data = r.read()
+                enc = (r.headers.get("Content-Encoding") or "").lower().strip()
+                if enc == "gzip":
+                    data = gzip.decompress(data)
+                elif enc == "deflate":
+                    try:
+                        data = zlib.decompress(data)
+                    except zlib.error:
+                        data = zlib.decompress(data, -zlib.MAX_WBITS)
+                elif enc == "br":
+                    raise HttpErr("brotli response: install curl_cffi")
+                return data, r.headers.get("Content-Type", "") or ""
+        except Exception as e:
             last = e
             continue
-
-        if status in (301, 302, 303, 307, 308) and loc and depth < 6:
-            return fetch(urllib.parse.urljoin(url, loc), depth + 1)
-        if status >= 400:
-            if status >= 500:
-                last = HttpErr(f"HTTP {status}")
-                continue
-            raise HttpErr(f"HTTP {status}")
-        if enc == "gzip":
-            try: data = gzip.decompress(data)
-            except Exception: pass
-        elif enc == "deflate":
-            try: data = zlib.decompress(data)
-            except zlib.error:
-                try: data = zlib.decompress(data, -zlib.MAX_WBITS)
-                except Exception: pass
-        elif enc == "br":
-            try:
-                import brotli
-                data = brotli.decompress(data)
-            except Exception: pass
-        return data, ctype
     raise last if last else HttpErr("unknown")
-
-
-class Renderer:
-    def __init__(self):
-        from playwright.sync_api import sync_playwright
-        self._pw = sync_playwright().start()
-        self.browser = self._pw.chromium.launch(headless=True, args=[
-            "--disable-gpu", "--disable-dev-shm-usage",
-            "--no-sandbox", "--disable-setuid-sandbox",
-            "--disable-images", "--blink-settings=imagesEnabled=false",
-            "--disable-extensions", "--disable-background-timer-throttling",
-            "--disable-renderer-backgrounding",
-            "--disable-backgrounding-occluded-windows",
-        ])
-        self._lock = threading.Lock()
-
-    def render(self, url, timeout=12000):
-        captured = []
-        with self._lock:
-            context = self.browser.new_context(
-                user_agent=UA,
-                java_script_enabled=True,
-                bypass_csp=True,
-            )
-            context.route(
-                "**/*.{png,jpg,jpeg,gif,webp,avif,svg,ico,woff,woff2,ttf,otf,eot,mp4,webm,mp3,ogg,wav}",
-                lambda route: route.abort())
-            page = context.new_page()
-            page.on("request", lambda req: captured.append(req.url))
-            try:
-                page.goto(url, wait_until="domcontentloaded", timeout=timeout)
-                try:
-                    page.wait_for_load_state("networkidle", timeout=2500)
-                except Exception:
-                    pass
-                html = page.content()
-                final_url = page.url
-            finally:
-                try: context.close()
-                except Exception: pass
-        return html, captured, final_url
-
-    def close(self):
-        try: self.browser.close()
-        except Exception: pass
-        try: self._pw.stop()
-        except Exception: pass
-
-
-RENDERER = None
 
 
 def extract_assets(text, base, ctype=""):
@@ -331,36 +225,6 @@ def extract_snippets(html):
     return out
 
 
-def build_preview(page_url, page_title, sn, css_files, js_files):
-    gallery_dir = os.path.join(ROOT, "_gallery", safe_dirname(HOST))
-    css_tags = "\n".join(
-        f'<link rel="stylesheet" href="{html_escape(rel_from(gallery_dir, c))}">'
-        for c in css_files[:100])
-    js_tags = "\n".join(
-        f'<script src="{html_escape(rel_from(gallery_dir, j))}"></script>'
-        for j in js_files[:100])
-    body = sn["code"]
-    if sn["lang"] == "css":
-        body = f"<style>{body}</style>"
-    elif sn["lang"] in ("js", "ts", "tsx", "jsx"):
-        body = f"<script type='module'>{body}</script>"
-    title = html_escape((page_title or "") + f" — snippet #{sn['index']}")
-    return f"""<!doctype html>
-<html><head><meta charset="utf-8"><title>{title}</title>
-<meta name="viewport" content="width=device-width, initial-scale=1">
-{css_tags}
-{js_tags}
-<style>
-body {{ margin:0; padding:2rem; background:#fafafa; font-family: system-ui, sans-serif; }}
-.demo-wrap {{ max-width: 960px; margin: 0 auto; }}
-.hdr {{ font: 12px/1.4 ui-monospace, monospace; color:#666; margin-bottom: 1rem; }}
-.hdr a {{ color:#2563eb; }}
-</style></head><body><div class="demo-wrap">
-<div class="hdr">from <a href="{html_escape(page_url)}" target="_blank">{html_escape(page_url)}</a>
- &middot; snippet #{sn['index']} ({sn['lang'] or '?'})</div>
-{body}</div></body></html>"""
-
-
 def rewrite_links(html, page_url, file_path):
     domain = host_of(page_url)
     pat = re.compile(r'((?:https?:)?//' + re.escape(domain) + r'(?::\d+)?)([^\s"\'()<>]*)', re.I)
@@ -371,7 +235,10 @@ def rewrite_links(html, page_url, file_path):
             target = local_path(urllib.parse.urlunparse(
                 ("https", p.netloc, p.path or "/", "", p.query, "")))
             if os.path.exists(target):
-                return rel_from(os.path.dirname(file_path), target)
+                try:
+                    return os.path.relpath(target, os.path.dirname(file_path))
+                except Exception:
+                    return m.group(0)
         except Exception:
             pass
         return m.group(0)
@@ -386,9 +253,10 @@ class Dash:
         self.bytes = 0
         self.start = time.time()
         self.samples = []
-        self.running = True
+        self.log_lines = []
+        self.finished = False
 
-    def hit(self, kind, nbytes=0, visited=0):
+    def hit(self, kind, nbytes=0, visited=0, msg=None):
         with self.lock:
             if kind == "ok": self.ok += 1
             elif kind == "err": self.err += 1
@@ -397,8 +265,13 @@ class Dash:
             self.visited = visited or self.visited
             now = time.time()
             self.samples.append((now, self.ok + self.skip))
-            if len(self.samples) > 200:
-                self.samples = self.samples[-200:]
+            if len(self.samples) > 400:
+                self.samples = self.samples[-400:]
+            if msg:
+                ts = time.strftime("%H:%M:%S")
+                self.log_lines.append(f"[{ts}] {msg}")
+                if len(self.log_lines) > 2000:
+                    self.log_lines = self.log_lines[-2000:]
 
     def status(self):
         with self.lock:
@@ -413,51 +286,804 @@ class Dash:
                     inst = (c1 - c0) / (t1 - t0)
             return {
                 "elapsed": elapsed,
-                "ok": self.ok,
-                "skip": self.skip,
-                "err": self.err,
-                "done": done,
-                "visited": self.visited,
-                "rate_avg": rate,
-                "rate_now": inst,
-                "bytes": self.bytes,
-                "mb": self.bytes / (1024 * 1024),
+                "ok": self.ok, "skip": self.skip, "err": self.err,
+                "done": done, "visited": self.visited,
+                "rate_avg": rate, "rate_now": inst,
+                "bytes": self.bytes, "mb": self.bytes / (1024 * 1024),
+                "finished": self.finished,
+                "tail": "\n".join(self.log_lines[-300:]),
             }
-
-    def render(self):
-        s = self.status()
-        h = int(s["elapsed"] // 3600)
-        m = int((s["elapsed"] % 3600) // 60)
-        sec = int(s["elapsed"] % 60)
-        bar_w = 40
-        filled = min(bar_w, int(bar_w * (s["done"] / max(1, s["visited"]))))
-        bar = "█" * filled + "░" * (bar_w - filled)
-        pct = 100.0 * s["done"] / max(1, s["visited"])
-        return (f"\r[{bar}] {pct:5.1f}%  "
-                f"{h:02d}:{m:02d}:{sec:02d}  "
-                f"ok={s['ok']}  skip={s['skip']}  err={s['err']}  "
-                f"rate={s['rate_now']:5.1f}/s (avg {s['rate_avg']:5.1f}/s)  "
-                f"{s['mb']:7.1f} MB")
 
 
 DASH = Dash()
 
 
+DASHBOARD_HTML = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#121110">
+<title>uiverse crawler — live mirror</title>
+<!--
+  Typeface: Source Serif 4 (SIL Open Font License)
+  Live activity indicator adapted from Uiverse.io by aryamitra06
+  (https://uiverse.io/aryamitra06/silent-lion-21, MIT License)
+-->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Source+Serif+4:ital,opsz,wght@0,8..60,400..700;1,8..60,400..700&display=swap" rel="stylesheet">
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #121110;
+    --surface: #191715;
+    --surface-2: #221f1c;
+    --line: rgba(240, 233, 220, 0.10);
+    --line-strong: rgba(240, 233, 220, 0.18);
+    --text: #f2ece1;
+    --text-2: #b6ac9c;
+    --text-3: #8b8274;
+    --accent: #e3a85a;
+    --accent-hover: #efbd7d;
+    --accent-ink: #1c1305;
+    --ok: #93c1a1;
+    --err: #e2907f;
+    --skip: #a69c8c;
+    --render: #c3b1e6;
+    --radius: 14px;
+    --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+    --pad-x: 28px;
+  }
+
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  html, body { height: 100%; }
+
+  body {
+    font-family: "Source Serif 4", Georgia, "Times New Roman", Times, serif;
+    font-size: 15px;
+    line-height: 1.6;
+    background: var(--bg);
+    color: var(--text);
+    display: grid;
+    grid-template-rows: auto auto 1fr auto;
+    height: 100dvh;
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+    font-optical-sizing: auto;
+  }
+
+  a { touch-action: manipulation; }
+  a, button { -webkit-tap-highlight-color: transparent; }
+
+  ::selection { background: var(--accent); color: var(--accent-ink); }
+
+  :where(a, button, [tabindex]):focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    border-radius: 4px;
+  }
+
+  .skip-link {
+    position: absolute;
+    left: 16px;
+    top: -48px;
+    z-index: 10;
+    padding: 8px 14px;
+    background: var(--accent);
+    color: var(--accent-ink);
+    font-weight: 700;
+    text-decoration: none;
+    border-radius: 8px;
+    transition: top 120ms var(--ease);
+  }
+  .skip-link:focus { top: 12px; }
+
+  /* ---------- Top bar ---------- */
+
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 24px;
+    padding: 18px max(var(--pad-x), env(safe-area-inset-left)) 18px max(var(--pad-x), env(safe-area-inset-right));
+    border-bottom: 1px solid var(--line);
+    background: var(--bg);
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+  }
+
+  .mark {
+    flex: none;
+    display: inline-flex;
+    color: var(--accent);
+  }
+
+  .brand-text { min-width: 0; }
+
+  .brand h1 {
+    font-size: 21px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    line-height: 1.15;
+    text-wrap: balance;
+  }
+
+  .brand .subtitle {
+    margin-top: 2px;
+    font-size: 12.5px;
+    color: var(--text-3);
+    line-height: 1.3;
+  }
+
+  .top-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex: none;
+  }
+
+  .state-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    height: 38px;
+    padding: 0 14px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--surface);
+    color: var(--ok);
+    font-size: 13px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .state-pill[data-state="finished"] {
+    color: var(--accent);
+    border-color: var(--line-strong);
+  }
+
+  .state-pill[data-state="finished"] .loader { display: none; }
+
+  /* Activity bars, adapted from the Uiverse loader */
+  .loader {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 20px;
+  }
+
+  .loader .bar {
+    display: block;
+    width: 2px;
+    height: 11px;
+    border-radius: 2px;
+    background: currentColor;
+    animation: bar-pulse 1s linear infinite;
+  }
+
+  .loader .bar:nth-child(2) {
+    height: 17px;
+    animation-delay: 0.25s;
+  }
+
+  .loader .bar:nth-child(3) { animation-delay: 0.5s; }
+
+  @keyframes bar-pulse {
+    20% { transform: scaleY(1.5); }
+    40% { transform: scaleY(1); }
+  }
+
+  .download {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    height: 38px;
+    padding: 0 16px;
+    border-radius: 8px;
+    background: var(--accent);
+    color: var(--accent-ink);
+    font-size: 13px;
+    font-weight: 700;
+    text-decoration: none;
+    white-space: nowrap;
+    transition: background-color 120ms var(--ease);
+  }
+
+  .download:hover { background: var(--accent-hover); }
+
+  .download svg { flex: none; }
+
+  .download.disabled {
+    background: transparent;
+    border: 1px solid var(--line);
+    color: var(--text-3);
+    pointer-events: none;
+    font-weight: 600;
+  }
+
+  /* ---------- Overview ---------- */
+
+  .overview {
+    display: grid;
+    gap: 16px;
+    padding: 18px max(var(--pad-x), env(safe-area-inset-left)) 20px max(var(--pad-x), env(safe-area-inset-right));
+    border-bottom: 1px solid var(--line);
+  }
+
+  .metrics {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--surface);
+    overflow: hidden;
+  }
+
+  .metric {
+    padding: 12px 20px;
+    min-width: 0;
+  }
+
+  .metric + .metric { border-left: 1px solid var(--line); }
+
+  .metric .label {
+    display: block;
+    font-size: 12px;
+    color: var(--text-3);
+    line-height: 1.3;
+  }
+
+  .metric .value {
+    display: block;
+    margin-top: 2px;
+    font-size: 21px;
+    font-weight: 700;
+    line-height: 1.1;
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum" 1;
+  }
+
+  .metric .unit {
+    margin-left: 2px;
+    font-size: 12.5px;
+    font-weight: 400;
+    color: var(--text-3);
+  }
+
+  .metric .value.is-ok { color: var(--ok); }
+  .metric .value.is-err { color: var(--err); }
+  .metric .value.is-accent { color: var(--accent); }
+
+  .progress-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .progress-head .label {
+    font-size: 12.5px;
+    color: var(--text-2);
+  }
+
+  .progress-head .pct {
+    font-size: 19px;
+    font-weight: 700;
+    color: var(--accent);
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum" 1;
+    line-height: 1.1;
+  }
+
+  .track {
+    margin-top: 8px;
+    height: 8px;
+    border-radius: 4px;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    overflow: hidden;
+  }
+
+  #bar {
+    height: 100%;
+    width: 100%;
+    border-radius: 3px;
+    background: var(--accent);
+    transform: scaleX(0);
+    transform-origin: left center;
+    transition: transform 400ms var(--ease);
+  }
+
+  /* ---------- Activity ledger ---------- */
+
+  .workspace {
+    display: flex;
+    min-height: 0;
+    padding: 16px max(var(--pad-x), env(safe-area-inset-left)) 0 max(var(--pad-x), env(safe-area-inset-right));
+  }
+
+  .ledger {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    overflow: hidden;
+  }
+
+  .ledger-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 13px 18px;
+    border-bottom: 1px solid var(--line);
+    flex: none;
+  }
+
+  .ledger-head h2 {
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 1.3;
+    text-wrap: balance;
+  }
+
+  .ledger-meta {
+    display: flex;
+    align-items: baseline;
+    gap: 18px;
+    font-size: 12.5px;
+    color: var(--text-3);
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum" 1;
+  }
+
+  #log {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-gutter: stable;
+    padding: 6px 0;
+    scrollbar-width: thin;
+    scrollbar-color: var(--surface-2) transparent;
+  }
+
+  #log::-webkit-scrollbar { width: 10px; }
+  #log::-webkit-scrollbar-track { background: transparent; }
+  #log::-webkit-scrollbar-thumb {
+    background: var(--surface-2);
+    border: 3px solid var(--surface);
+    border-radius: 10px;
+  }
+
+  .log-row {
+    display: grid;
+    grid-template-columns: 62px 46px minmax(0, 1fr);
+    gap: 10px;
+    padding: 5px 18px;
+    font-size: 13.5px;
+    line-height: 1.5;
+    border-left: 2px solid transparent;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 28px;
+  }
+
+  .log-row:hover { background: rgba(240, 233, 220, 0.025); }
+
+  .log-row .time {
+    color: var(--text-3);
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum" 1;
+    font-size: 12.5px;
+    line-height: 1.62;
+  }
+
+  .log-row .tag {
+    font-size: 11.5px;
+    font-weight: 600;
+    line-height: 1.8;
+    color: var(--text-3);
+  }
+
+  .log-row .msg {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    color: var(--text-2);
+  }
+
+  .log-row.is-ok .tag { color: var(--ok); }
+  .log-row.is-err .tag { color: var(--err); }
+  .log-row.is-err .msg { color: var(--err); }
+  .log-row.is-skip .tag { color: var(--skip); }
+  .log-row.is-skip .msg { color: var(--text-3); }
+  .log-row.is-render .tag { color: var(--render); }
+  .log-row.is-render .msg { color: var(--render); }
+
+  .log-empty {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 28px 18px;
+    color: var(--text-3);
+    font-size: 13.5px;
+  }
+
+  .log-empty .loader { color: var(--accent); }
+
+  /* ---------- Footer ---------- */
+
+  footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px 24px;
+    flex-wrap: wrap;
+    padding: 11px max(var(--pad-x), env(safe-area-inset-left)) max(11px, env(safe-area-inset-bottom)) max(var(--pad-x), env(safe-area-inset-right));
+    border-top: 1px solid var(--line);
+    font-size: 12.5px;
+    color: var(--text-3);
+    flex: none;
+  }
+
+  .footer-group {
+    display: flex;
+    align-items: baseline;
+    gap: 20px;
+    flex-wrap: wrap;
+  }
+
+  footer .value {
+    color: var(--text-2);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum" 1;
+  }
+
+  #dl-hint { text-align: right; }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  /* ---------- Responsive ---------- */
+
+  @media (max-width: 860px) {
+    :root { --pad-x: 20px; }
+    .topbar { gap: 16px; padding-top: 16px; padding-bottom: 16px; }
+    .overview { padding-top: 16px; padding-bottom: 18px; }
+    .workspace { padding-top: 14px; }
+    footer { padding-top: 10px; padding-bottom: max(10px, env(safe-area-inset-bottom)); }
+    .brand h1 { font-size: 19px; }
+  }
+
+  @media (max-width: 640px) {
+    .topbar { flex-wrap: wrap; }
+    .top-actions { width: 100%; justify-content: space-between; }
+
+    .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .metric { padding: 11px 16px; }
+    .metric + .metric { border-left: 0; }
+    .metric:nth-child(even) { border-left: 1px solid var(--line); }
+    .metric:nth-child(n + 3) { border-top: 1px solid var(--line); }
+    .metric .value { font-size: 19px; }
+
+    .ledger-meta .refresh { display: none; }
+
+    .log-row {
+      grid-template-columns: 56px 40px minmax(0, 1fr);
+      gap: 8px;
+      padding: 5px 14px;
+      font-size: 12.5px;
+    }
+    .log-row .time { font-size: 12px; line-height: 1.7; }
+    .log-row .tag { font-size: 11px; line-height: 1.9; }
+
+    .ledger-head { padding: 12px 14px; }
+    #dl-hint { text-align: left; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.001ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.001ms !important;
+    }
+  }
+</style>
+</head>
+<body>
+
+<a class="skip-link" href="#log">Skip to activity</a>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="mark" aria-hidden="true">
+      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+        <rect x="3" y="3" width="7" height="7" rx="1.5"></rect>
+        <rect x="14" y="3" width="7" height="7" rx="1.5" fill="currentColor" stroke="none"></rect>
+        <rect x="3" y="14" width="7" height="7" rx="1.5" fill="currentColor" stroke="none"></rect>
+        <rect x="14" y="14" width="7" height="7" rx="1.5"></rect>
+      </svg>
+    </span>
+    <div class="brand-text">
+      <h1 translate="no">uiverse crawler</h1>
+      <p class="subtitle">Live mirror of uiverse.io</p>
+    </div>
+  </div>
+
+  <div class="top-actions">
+    <span class="state-pill" id="state-pill" data-state="running">
+      <span class="loader" aria-hidden="true">
+        <span class="bar"></span><span class="bar"></span><span class="bar"></span>
+      </span>
+      <span id="state">running</span>
+    </span>
+    <a class="download disabled" id="dl" href="/download.zip" aria-disabled="true" aria-describedby="dl-hint" tabindex="-1" title="Available when the crawl finishes">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M12 4v11m0 0 4-4m-4 4-4-4"></path>
+        <path d="M5 19h14"></path>
+      </svg>
+      <span>Download .zip</span>
+    </a>
+  </div>
+</header>
+
+<section class="overview" aria-label="Crawl overview">
+  <dl class="metrics">
+    <div class="metric">
+      <dt class="label">Done</dt>
+      <dd class="value is-accent" id="done">0</dd>
+    </div>
+    <div class="metric">
+      <dt class="label">Mirrored</dt>
+      <dd class="value is-ok" id="ok">0</dd>
+    </div>
+    <div class="metric">
+      <dt class="label">Errors</dt>
+      <dd class="value is-err" id="err">0</dd>
+    </div>
+    <div class="metric">
+      <dt class="label">Rate</dt>
+      <dd class="value"><span id="rate">0.0</span><span class="unit">/s</span></dd>
+    </div>
+  </dl>
+
+  <div class="progress-block">
+    <div class="progress-head">
+      <span class="label" id="progress-label">Progress</span>
+      <span class="pct" id="pct">0%</span>
+    </div>
+    <div class="track" id="track" role="progressbar" aria-labelledby="progress-label" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+      <div id="bar"></div>
+    </div>
+  </div>
+</section>
+
+<main class="workspace">
+  <section class="ledger" aria-labelledby="ledger-title">
+    <div class="ledger-head">
+      <h2 id="ledger-title">Activity</h2>
+      <div class="ledger-meta">
+        <span id="log-count">0 events</span>
+        <span class="refresh">refreshes twice a second</span>
+      </div>
+    </div>
+    <div id="log" role="log" aria-live="off" tabindex="0">
+      <div class="log-empty">
+        <span class="loader" aria-hidden="true"><span class="bar"></span><span class="bar"></span><span class="bar"></span></span>
+        <span>Waiting for the first page…</span>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="footer-group">
+    <span><span id="elapsed">00:00:00</span> elapsed</span>
+    <span><span class="value" id="mb">0.0</span> MB downloaded</span>
+    <span><span class="value" id="visited">0</span> pages visited</span>
+  </div>
+  <span id="dl-hint">The .zip unlocks when the crawl finishes</span>
+</footer>
+
+<div class="sr-only" id="announcer" role="status" aria-live="polite"></div>
+
+<script>
+(function () {
+  var el = {
+    done: document.getElementById('done'),
+    ok: document.getElementById('ok'),
+    err: document.getElementById('err'),
+    rate: document.getElementById('rate'),
+    bar: document.getElementById('bar'),
+    track: document.getElementById('track'),
+    pct: document.getElementById('pct'),
+    log: document.getElementById('log'),
+    logCount: document.getElementById('log-count'),
+    elapsed: document.getElementById('elapsed'),
+    mb: document.getElementById('mb'),
+    visited: document.getElementById('visited'),
+    state: document.getElementById('state'),
+    statePill: document.getElementById('state-pill'),
+    dl: document.getElementById('dl'),
+    dlHint: document.getElementById('dl-hint'),
+    announcer: document.getElementById('announcer')
+  };
+
+  var lastTail = null;
+  var lastFinished = null;
+  var timer = null;
+  var inFlight = false;
+
+  var FILE = /^\[(\d{2}:\d{2}:\d{2})\]\s*(.*)$/;
+  var TAGGED = /^(OK|SKIP|ERR|RENDER)\b\s*(.*)$/;
+  var CLASSES = { OK: 'is-ok', SKIP: 'is-skip', ERR: 'is-err', RENDER: 'is-render' };
+
+  function escapeHtml(s) {
+    return s.replace(/[&<>]/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c];
+    });
+  }
+
+  function emptyState(text) {
+    return '<div class="log-empty">' +
+      '<span class="loader" aria-hidden="true"><span class="bar"></span><span class="bar"></span><span class="bar"></span></span>' +
+      '<span>' + escapeHtml(text) + '</span></div>';
+  }
+
+  function rowHtml(line) {
+    var time = '';
+    var rest = line;
+    var m = FILE.exec(line);
+    if (m) { time = m[1]; rest = m[2]; }
+
+    var tag = '';
+    var msg = rest;
+    var t = TAGGED.exec(rest);
+    if (t) { tag = t[1]; msg = t[2]; }
+
+    var cls = CLASSES[tag] ? ' ' + CLASSES[tag] : '';
+    return '<div class="log-row' + cls + '">' +
+      '<span class="time">' + escapeHtml(time) + '</span>' +
+      '<span class="tag">' + escapeHtml(tag) + '</span>' +
+      '<span class="msg">' + escapeHtml(msg) + '</span>' +
+      '</div>';
+  }
+
+  function renderLog(tail) {
+    if (tail === lastTail) return;
+    lastTail = tail;
+
+    var nearBottom = el.log.scrollHeight - el.log.scrollTop - el.log.clientHeight < 40;
+    var lines = (tail || '').split('\n');
+    var html = '';
+    var count = 0;
+
+    for (var i = 0; i < lines.length; i++) {
+      if (!lines[i]) continue;
+      count++;
+      html += rowHtml(lines[i]);
+    }
+
+    el.log.innerHTML = html || emptyState('Waiting for the first page…');
+    el.logCount.textContent = count + (count === 1 ? ' event' : ' events');
+    if (nearBottom) el.log.scrollTop = el.log.scrollHeight;
+  }
+
+  function setFinishedUI(finished) {
+    el.statePill.dataset.state = finished ? 'finished' : 'running';
+    el.state.textContent = finished ? 'finished' : 'running';
+    el.dl.classList.toggle('disabled', !finished);
+    el.dl.setAttribute('aria-disabled', String(!finished));
+
+    if (finished) {
+      el.dl.removeAttribute('tabindex');
+      el.dl.removeAttribute('title');
+      el.dlHint.textContent = 'Mirror ready to download';
+    } else {
+      el.dl.setAttribute('tabindex', '-1');
+      el.dl.setAttribute('title', 'Available when the crawl finishes');
+      el.dlHint.textContent = 'The .zip unlocks when the crawl finishes';
+    }
+
+    if (lastFinished !== null && lastFinished !== finished) {
+      el.announcer.textContent = finished
+        ? 'Crawl finished. The mirror is ready to download.'
+        : 'Crawl is running again.';
+    }
+    lastFinished = finished;
+  }
+
+  function formatCount(n) {
+    return Number(n || 0).toLocaleString('en-US');
+  }
+
+  function update(s) {
+    if (!s) return;
+
+    el.done.textContent = formatCount(s.done);
+    el.ok.textContent = formatCount(s.ok);
+    el.err.textContent = formatCount(s.err);
+    el.rate.textContent = Number(s.rate_now || 0).toFixed(1);
+    el.elapsed.textContent = s.elapsed_hms || '00:00:00';
+    el.mb.textContent = Number(s.mb || 0).toFixed(1);
+    el.visited.textContent = formatCount(s.visited);
+
+    var pct = Math.max(0, Math.min(100, Number(s.pct) || 0));
+    el.bar.style.transform = 'scaleX(' + pct / 100 + ')';
+    el.pct.textContent = Math.round(pct) + '%';
+    el.track.setAttribute('aria-valuenow', String(Math.round(pct)));
+
+    renderLog(s.tail || '');
+    setFinishedUI(!!s.finished);
+  }
+
+  function schedule() {
+    clearTimeout(timer);
+    timer = setTimeout(poll, 500);
+  }
+
+  function poll() {
+    if (inFlight || document.hidden) return;
+    inFlight = true;
+
+    fetch('/status.json', { cache: 'no-store' })
+      .then(function (r) {
+        if (!r.ok) throw new Error('status ' + r.status);
+        return r.json();
+      })
+      .then(update)
+      .catch(function () { /* keep the last good state */ })
+      .then(function () {
+        inFlight = false;
+        schedule();
+      });
+  }
+
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden) poll();
+  });
+
+  el.dl.addEventListener('click', function (e) {
+    if (el.dl.getAttribute('aria-disabled') === 'true') e.preventDefault();
+  });
+
+  poll();
+})();
+</script>
+</body>
+</html>"""
+
+
 class Job:
-    def __init__(self, do_render=False, max_urls=0):
+    def __init__(self, max_urls=0):
         self.visited = set()
         self.q = queue.Queue()
         self.lock = threading.Lock()
         self.count = self.ok = self.err = 0
-        self.do_render = do_render
         self.max_urls = max_urls
-        self._snippet_buffer = []
-        self._snippet_lock = threading.Lock()
-        self._buffer_flush_every = 100
-        self._existing = set()
-        self._css_cache = []
-        self._js_cache = []
-        self._cache_built = False
 
         base = os.path.join(ROOT, safe_dirname(HOST))
         self.snippets_dir = os.path.join(ROOT, "_snippets", safe_dirname(HOST))
@@ -471,6 +1097,7 @@ class Job:
         if not os.path.exists(self.index_path):
             with open(self.index_path, "w", encoding="utf-8") as f:
                 f.write(f"# Snippets — {HOST}\n\n")
+        self._existing = set()
         self._preload_existing()
 
     def _preload_existing(self):
@@ -479,13 +1106,7 @@ class Job:
             return
         for dirpath, _, files in os.walk(site_root):
             for name in files:
-                full = os.path.join(dirpath, name)
-                self._existing.add(full)
-                if name.endswith(".css"):
-                    self._css_cache.append(full)
-                elif name.endswith((".js", ".mjs")):
-                    self._js_cache.append(full)
-        self._cache_built = True
+                self._existing.add(os.path.join(dirpath, name))
 
     def add(self, u):
         with self.lock:
@@ -503,59 +1124,10 @@ class Job:
         except Exception:
             pass
 
-    def _write_meta(self, url, status, ctype, size, assets):
-        p = urllib.parse.urlparse(url)
-        slug = (p.path or "/").strip("/").replace("/", "__") or "index"
-        if p.query:
-            slug += "__" + re.sub(r'[^A-Za-z0-9]', "_", p.query)[:40]
-        fp = os.path.join(self.meta_dir, slug + ".json")
-        try:
-            with open(fp, "w", encoding="utf-8") as f:
-                json.dump({"url": url, "status": status, "content_type": ctype,
-                           "size_bytes": size, "asset_count": len(assets),
-                           "assets": sorted(assets)}, f, indent=2)
-        except Exception:
-            pass
-
     def process(self, url):
         lp = local_path(url)
         os.makedirs(os.path.dirname(lp), exist_ok=True)
         ext = os.path.splitext(lp)[1].lower()
-
-        if (self.do_render and RENDERER is not None
-                and url.endswith("/") and lp not in self._existing):
-            try:
-                html, net_urls, final_url = RENDERER.render(url)
-                with open(lp, "wb") as f:
-                    f.write(html.encode("utf-8"))
-                self._existing.add(lp)
-                net_assets = set()
-                for nu in net_urls:
-                    nn = norm_url(nu, final_url)
-                    if nn:
-                        net_assets.add(nn)
-                        self.add(nn)
-                assets = extract_assets(html, final_url, "text/html")
-                for a in assets:
-                    self.add(a)
-                title_m = RE_TITLE.search(html) or RE_H1.search(html)
-                page_title = strip_tags(title_m.group(1)) if title_m else ""
-                snips = extract_snippets(html)
-                self._save_snippets(url, page_title, snips)
-                try:
-                    new_html = rewrite_links(html, final_url, lp)
-                    with open(lp, "w", encoding="utf-8") as f:
-                        f.write(new_html)
-                except Exception:
-                    pass
-                self._write_meta(url, 200, "text/html", len(html), assets | net_assets)
-                with self.lock:
-                    self.count += 1
-                    self.ok += 1
-                DASH.hit("ok", len(html), len(self.visited))
-                return
-            except Exception as e:
-                self._log_err(url, f"render: {e}")
 
         if lp in self._existing or os.path.isfile(lp):
             try:
@@ -563,15 +1135,11 @@ class Job:
                     data = f.read()
             except Exception:
                 data = b""
-            self._existing.add(lp)
             with self.lock:
                 self.count += 1
                 self.ok += 1
-            DASH.hit("skip", len(data), len(self.visited))
-            if not data:
-                return
+            DASH.hit("skip", len(data), len(self.visited), f"SKIP {url}")
             ctype = ""
-            skipped = True
         else:
             try:
                 data, ctype = fetch(url)
@@ -579,7 +1147,7 @@ class Job:
                 with self.lock:
                     self.err += 1
                 self._log_err(url, str(e))
-                DASH.hit("err", 0, len(self.visited))
+                DASH.hit("err", 0, len(self.visited), f"ERR  {url} {e}")
                 return
             with open(lp, "wb") as f:
                 f.write(data)
@@ -587,15 +1155,13 @@ class Job:
             with self.lock:
                 self.count += 1
                 self.ok += 1
-            DASH.hit("ok", len(data), len(self.visited))
-            skipped = False
+            DASH.hit("ok", len(data), len(self.visited), f"OK   {url}")
 
         textual = ext in TEXTUAL_EXT or any(
             k in (ctype or "").lower() for k in
             ("text", "json", "javascript", "css", "xml", "svg",
              "webmanifest", "x-javascript"))
         if not textual or not data:
-            self._write_meta(url, 200, ctype, len(data), set())
             return
 
         try:
@@ -619,13 +1185,9 @@ class Job:
             except Exception:
                 pass
 
-        self._write_meta(url, 200, ctype, len(data), assets)
-
     def _save_snippets(self, page_url, page_title, snippets):
         if not snippets:
             return
-        if not self._cache_built:
-            self._preload_existing()
         slug = (urllib.parse.urlparse(page_url).path or "/").strip("/").replace("/", "__") or "index"
         q = urllib.parse.urlparse(page_url).query
         if q:
@@ -636,33 +1198,16 @@ class Job:
             txt_path = os.path.join(self.snippets_dir, fn_txt)
             with open(txt_path, "w", encoding="utf-8") as f:
                 f.write(sn["code"])
-            fn_html = f"{slug}__snip{sn['index']:03d}.html"
-            gallery_path = os.path.join(self.gallery_dir, fn_html)
-            with open(gallery_path, "w", encoding="utf-8") as f:
-                f.write(build_preview(page_url, page_title, sn,
-                                      self._css_cache, self._js_cache))
-            with self._snippet_lock:
-                self._snippet_buffer.append(
-                    (page_url, page_title, sn, txt_path, gallery_path))
-                if len(self._snippet_buffer) >= self._buffer_flush_every:
-                    self._flush_snippet_buffer()
-
-    def _flush_snippet_buffer(self):
-        if not self._snippet_buffer:
-            return
-        buf = self._snippet_buffer
-        self._snippet_buffer = []
-        with open(self.index_path, "a", encoding="utf-8") as f:
-            for page_url, page_title, sn, txt_path, gallery_path in buf:
-                f.write(f"## {sn['index']:03d}  ·  `{sn['lang'] or '?'}`  ·  {page_title or page_url}\n\n")
-                f.write(f"- source : <{page_url}>\n")
-                f.write(f"- txt    : `{os.path.relpath(txt_path, self.snippets_dir)}`\n")
-                f.write(f"- gallery: `{os.path.relpath(gallery_path, self.gallery_dir)}`\n\n")
-                f.write("```" + (sn['lang'] or "") + "\n")
-                f.write(sn["code"][:800])
-                if len(sn["code"]) > 800:
-                    f.write("\n… (truncated)")
-                f.write("\n```\n\n")
+            with self._index_lock:
+                with open(self.index_path, "a", encoding="utf-8") as f:
+                    f.write(f"## {sn['index']:03d} · `{sn['lang'] or '?'}` · {page_title or page_url}\n\n")
+                    f.write(f"- source : <{page_url}>\n")
+                    f.write(f"- txt    : `{os.path.relpath(txt_path, self.snippets_dir)}`\n\n")
+                    f.write("```" + (sn['lang'] or "") + "\n")
+                    f.write(sn["code"][:800])
+                    if len(sn["code"]) > 800:
+                        f.write("\n… (truncated)")
+                    f.write("\n```\n\n")
 
     def run(self):
         self.add(START)
@@ -672,8 +1217,6 @@ class Job:
             except queue.Empty:
                 with self.lock:
                     if self.q.empty():
-                        with self._snippet_lock:
-                            self._flush_snippet_buffer()
                         return
                 continue
             try:
@@ -682,38 +1225,9 @@ class Job:
                 with self.lock:
                     self.err += 1
                 self._log_err(url, f"unexpected: {e}")
-                DASH.hit("err", 0, len(self.visited))
+                DASH.hit("err", 0, len(self.visited), f"ERR  {url} {e}")
             finally:
                 self.q.task_done()
-
-
-def pre_resolve(host):
-    try:
-        socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
-    except Exception:
-        pass
-
-
-class Handler(http.server.SimpleHTTPRequestHandler):
-    extensions_map = {
-        **http.server.SimpleHTTPRequestHandler.extensions_map,
-        ".js": "application/javascript", ".mjs": "application/javascript",
-        ".wasm": "application/wasm", ".webmanifest": "application/manifest+json",
-        ".svg": "image/svg+xml", ".woff2": "font/woff2",
-        ".avif": "image/avif", ".onnx": "application/octet-stream",
-        ".zip": "application/zip",
-    }
-    def end_headers(self):
-        self.send_header("Cache-Control", "no-store")
-        super().end_headers()
-
-
-def dashboard_loop(stop_event):
-    while not stop_event.is_set():
-        sys.stdout.write(DASH.render())
-        sys.stdout.flush()
-        time.sleep(0.5)
-    sys.stdout.write("\n")
 
 
 def make_zip():
@@ -733,71 +1247,38 @@ def make_zip():
     return zip_path
 
 
-def dashboard_server(port):
-    html = """<!doctype html><html><head><meta charset="utf-8">
-<title>uiverse crawler</title>
-<style>
-body{font-family:system-ui,sans-serif;background:#0b0b0f;color:#eaeaea;padding:24px;max-width:960px;margin:0 auto}
-h1{font-size:18px;font-weight:600;margin:0 0 16px}
-.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:16px}
-.card{background:#16161c;border:1px solid #26262e;border-radius:12px;padding:14px}
-.card .k{font-size:11px;color:#888;text-transform:uppercase;letter-spacing:.05em}
-.card .v{font-size:22px;font-weight:600;margin-top:4px}
-.bar{background:#16161c;border:1px solid #26262e;border-radius:12px;height:12px;overflow:hidden;margin-bottom:8px}
-.bar > div{height:100%;background:linear-gradient(90deg,#0a84ff,#5e5ce6);transition:width .3s}
-pre{background:#16161c;border:1px solid #26262e;border-radius:12px;padding:14px;font-size:12px;max-height:340px;overflow:auto;white-space:pre-wrap;word-break:break-all}
-a.btn{display:inline-block;margin-top:14px;padding:10px 16px;background:#0a84ff;color:#fff;border-radius:10px;text-decoration:none;font-weight:600}
-</style></head><body>
-<h1>uiverse.io crawler — live dashboard</h1>
-<div class="grid">
-<div class="card"><div class="k">Elapsed</div><div class="v" id="elapsed">—</div></div>
-<div class="card"><div class="k">Done</div><div class="v" id="done">—</div></div>
-<div class="card"><div class="k">Rate</div><div class="v" id="rate">—</div></div>
-<div class="card"><div class="k">Downloaded</div><div class="v" id="mb">—</div></div>
-</div>
-<div class="bar"><div id="prog" style="width:0%"></div></div>
-<div class="grid">
-<div class="card"><div class="k">OK</div><div class="v" id="ok">—</div></div>
-<div class="card"><div class="k">Skipped (cached)</div><div class="v" id="skip">—</div></div>
-<div class="card"><div class="k">Errors</div><div class="v" id="err">—</div></div>
-<div class="card"><div class="k">Visited</div><div class="v" id="visited">—</div></div>
-</div>
-<pre id="log"></pre>
-<a class="btn" href="/download.zip">Download full mirror (.zip)</a>
-<script>
-async function tick(){
-  try{
-    const r = await fetch('/status.json',{cache:'no-store'});
-    const s = await r.json();
-    document.getElementById('elapsed').textContent = s.elapsed_hms;
-    document.getElementById('done').textContent = s.done;
-    document.getElementById('rate').textContent = s.rate_now.toFixed(1)+'/s';
-    document.getElementById('mb').textContent = s.mb.toFixed(1)+' MB';
-    document.getElementById('ok').textContent = s.ok;
-    document.getElementById('skip').textContent = s.skip;
-    document.getElementById('err').textContent = s.err;
-    document.getElementById('visited').textContent = s.visited;
-    document.getElementById('prog').style.width = s.pct.toFixed(1)+'%';
-    document.getElementById('log').textContent = s.tail;
-  }catch(e){}
-}
-setInterval(tick, 500); tick();
-</script></body></html>"""
+def dashboard_server(port, host="0.0.0.0"):
     from http.server import BaseHTTPRequestHandler
-
-    log_tail = []
-    log_lock = threading.Lock()
 
     class DashHandler(BaseHTTPRequestHandler):
         def log_message(self, *a): pass
         def do_GET(self):
-            if self.path == "/":
-                body = html.encode("utf-8")
+            if self.path in ("/", "/index.html"):
+                body = DASHBOARD_HTML.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+            elif self.path == "/healthz":
+                payload = {
+                    "ok": True,
+                    "finished": DASH.finished,
+                    "ok_pages": DASH.ok,
+                    "errors": DASH.err,
+                    "visited": DASH.visited,
+                }
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/favicon.ico":
+                self.send_response(204)
+                self.end_headers()
             elif self.path == "/status.json":
                 s = DASH.status()
                 h = int(s["elapsed"] // 3600)
@@ -809,8 +1290,8 @@ setInterval(tick, 500); tick();
                     "ok": s["ok"], "skip": s["skip"], "err": s["err"],
                     "done": s["done"], "visited": s["visited"],
                     "rate_now": s["rate_now"], "rate_avg": s["rate_avg"],
-                    "mb": s["mb"], "pct": pct,
-                    "tail": "\n".join(log_tail[-80:]),
+                    "mb": s["mb"], "pct": pct, "finished": s["finished"],
+                    "tail": s["tail"],
                 }
                 body = json.dumps(payload).encode("utf-8")
                 self.send_response(200)
@@ -822,7 +1303,11 @@ setInterval(tick, 500); tick();
             elif self.path == "/download.zip":
                 zip_path = os.path.join(ROOT, "uiverse.zip")
                 if not os.path.exists(zip_path):
-                    zip_path = make_zip()
+                    self.send_response(404)
+                    self.send_header("Content-Type", "text/plain")
+                    self.end_headers()
+                    self.wfile.write(b"zip not ready yet")
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "application/zip")
                 self.send_header("Content-Disposition", 'attachment; filename="uiverse.zip"')
@@ -836,110 +1321,58 @@ setInterval(tick, 500); tick();
             else:
                 self.send_response(404); self.end_headers()
 
-    srv = http.server.ThreadingHTTPServer(("0.0.0.0", port), DashHandler)
-    t = threading.Thread(target=srv.serve_forever, daemon=True)
-    t.start()
-    print(f"Dashboard: http://0.0.0.0:{port}/")
-    return srv, log_tail, log_lock
-
-
-def serve(base_port):
-    site = os.path.join(ROOT, safe_dirname(HOST))
-    if not os.path.isdir(site):
-        print("No crawled folder found at", site)
-        return
-    h = functools.partial(Handler, directory=site)
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", base_port), h)
-    print(f"Serving {site}\nOpen http://localhost:{base_port}\nCtrl+C to stop")
-    try:
-        srv.serve_forever()
-    except KeyboardInterrupt:
-        print("\nstopped")
+    srv = http.server.ThreadingHTTPServer((host, port), DashHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    print(f"Dashboard: http://{host}:{port}/", flush=True)
+    return srv
 
 
 def main():
-    global RENDERER, ROOT
+    global ROOT
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=ROOT)
-    ap.add_argument("--threads-per-site", type=int, default=256)
-    ap.add_argument("--max-urls", type=int, default=0)
-    ap.add_argument("--render", action="store_true")
-    ap.add_argument("--no-render", action="store_true")
-    ap.add_argument("--no-serve", action="store_true")
-    ap.add_argument("--serve-only", action="store_true")
-    ap.add_argument("--base-port", type=int, default=8080)
-    ap.add_argument("--dash-port", type=int, default=9090)
-    ap.add_argument("--zip-at-end", action="store_true")
-    ap.add_argument("--zip-during", action="store_true")
+    ap.add_argument("--host", default=os.environ.get("HOST", "0.0.0.0"))
+    ap.add_argument("--threads-per-site", type=int,
+                    default=int(os.environ.get("THREADS_PER_SITE", "256")))
+    ap.add_argument("--max-urls", type=int,
+                    default=int(os.environ.get("MAX_URLS", "0")))
+    ap.add_argument("--dash-port", type=int,
+                    default=int(os.environ.get("PORT", "9090")))
+    ap.add_argument("--zip-at-end", action="store_true", default=True)
     args = ap.parse_args()
     ROOT = args.root
 
-    dash_srv = None
-    stop_event = threading.Event()
-    if not args.serve_only:
-        dash_srv, _, _ = dashboard_server(args.dash_port)
-        dash_thread = threading.Thread(target=dashboard_loop, args=(stop_event,), daemon=True)
-        dash_thread.start()
+    if not HAVE_CFFI:
+        print("WARNING: curl_cffi not installed — Cloudflare will block you.", file=sys.stderr, flush=True)
+        print("  pip install -r requirements.txt", file=sys.stderr, flush=True)
 
+    os.makedirs(ROOT, exist_ok=True)
+    dashboard_server(args.dash_port, args.host)
+    print(f"Crawling {START} | root={ROOT} | threads={args.threads_per_site} "
+          f"| max_urls={args.max_urls}", flush=True)
+
+    job = Job(max_urls=args.max_urls)
+    t0 = time.time()
+    ws = [threading.Thread(target=job.run, daemon=True)
+          for _ in range(args.threads_per_site)]
+    for t in ws:
+        t.start()
+    for t in ws:
+        t.join()
+    DASH.finished = True
+    print(f"\nDONE {HOST}  ok={job.ok} err={job.err} visited={len(job.visited)} "
+          f"in {time.time()-t0:.1f}s")
+
+    if args.zip_at_end:
+        zp = make_zip()
+        print(f"ZIP: {zp} ({os.path.getsize(zp)/(1024*1024):.1f} MB)")
+
+    print(f"Dashboard still running on :{args.dash_port}/ — Ctrl+C to exit")
     try:
-        if not args.serve_only:
-            do_render = False
-            if not args.no_render:
-                try:
-                    import playwright  # noqa
-                    do_render = True
-                except ImportError:
-                    if args.render:
-                        print("Playwright missing:\n  pip install playwright\n"
-                              "  python -m playwright install chromium", file=sys.stderr)
-                        sys.exit(1)
-            if do_render:
-                try:
-                    RENDERER = Renderer()
-                    print("Renderer: ON (fast mode)")
-                except Exception as e:
-                    print(f"Renderer failed ({e}); falling back.", file=sys.stderr)
-                    RENDERER = None
-                    do_render = False
-
-            os.makedirs(ROOT, exist_ok=True)
-            pre_resolve(HOST)
-            job = Job(do_render=do_render, max_urls=args.max_urls)
-
-            if args.zip_during:
-                zip_thread_stop = threading.Event()
-                def zip_loop():
-                    while not zip_thread_stop.is_set():
-                        time.sleep(120)
-                        try:
-                            make_zip()
-                        except Exception:
-                            pass
-                threading.Thread(target=zip_loop, daemon=True).start()
-
-            t0 = time.time()
-            ws = [threading.Thread(target=job.run, daemon=True)
-                  for _ in range(args.threads_per_site)]
-            for t in ws:
-                t.start()
-            for t in ws:
-                t.join()
-            stop_event.set()
-            time.sleep(0.6)
-            print(f"\nDONE {HOST}  ok={job.ok} err={job.err} visited={len(job.visited)} "
-                  f"in {time.time()-t0:.1f}s")
-            if args.zip_at_end or args.zip_during:
-                zp = make_zip()
-                print(f"ZIP: {zp} ({os.path.getsize(zp)/(1024*1024):.1f} MB)")
-            if RENDERER is not None:
-                RENDERER.close()
-            POOL.drop_all()
-
-        if not args.no_serve:
-            serve(args.base_port)
+        while True:
+            time.sleep(1)
     except KeyboardInterrupt:
-        stop_event.set()
-        print("\ninterrupted")
+        pass
 
 
 if __name__ == "__main__":
