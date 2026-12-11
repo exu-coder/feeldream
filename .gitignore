@@ -1,8 +1,10 @@
-offline-sites/
-offline-sites.zip
 __pycache__/
 *.pyc
 .playwright/
+uiverse/
+offline-sites/
+*.zip
 *.tar.gz
 *.tar.gz.*
 SHA256SUMS.txt
+.env
